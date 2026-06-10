@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Minesweeper + AI Solver</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: #0f111a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    color: #dce1ff;
+    user-select: none;
+  }
+
+  h1 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: #6488dc;
+    margin-bottom: 14px;
+    opacity: 0.75;
+  }
+
+  #wrap {
+    position: relative;
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 8px 48px #00000088;
+  }
+
+  canvas {
+    display: block;
+    cursor: default;
+  }
+
+  #hint {
+    margin-top: 12px;
+    font-size: 0.72rem;
+    color: #505878;
+    letter-spacing: 0.06em;
+  }
+</style>
+</head>
+<body>
+<h1>Minesweeper · AI Solver</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<p id="hint">Left-click to reveal · Right-click to flag · R to reset</p>
+
+<script>
+// ─── Constants (mirrors the Python source) ────────────────────────────────────
+const ROWS = 10, COLS = 10, MINES = 15;
+const CELL = 52, PAD = 16, TOP_BAR = 80;
+const W = COLS * CELL + PAD * 2;
+const H = ROWS * CELL + PAD * 2 + TOP_BAR;
+
+const C = {
+  BG:          '#0f111a',
+  CELL_HIDDEN: '#22263a',
+  CELL_REV:    '#161824',
+  CELL_HOVER:  '#2c324e',
+  MINE_RED:    '#dc3c3c',
+  FLAG_AMBER:  '#ffb932',
+  SAFE_GREEN:  '#3cc878',
+  BORDER_DIM:  '#37385a',
+  BORDER_LIT:  '#505a8c',
+  TEXT_MAIN:   '#dce1ff',
+  TEXT_DIM:    '#646e96',
+  BTN_OFF:     '#282c44',
+  BTN_ON:      '#3c78dc',
+  BTN_BORDER:  '#505a8c',
+};
+
+const NUM_COLORS = [
+  null,
+  '#508cff', // 1
+  '#3cd282', // 2
+  '#f05050', // 3
+  '#a050f0', // 4
+  '#f07832', // 5
+  '#3cd2d2', // 6
+  '#f03cb4', // 7
+  '#b4b4b4', // 8
+];
+
+const AI_DELAY = 220; // ms
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function key(r, c) { return r * 100 + c; }
+function unkey(k)  { return [Math.floor(k / 100), k % 100]; }
+
+function neighbors(r, c) {
+  const out = [];
+  for (let dr = -1; dr <= 1; dr++)
+    for (let dc = -1; dc <= 1; dc++) {
+      if (dr === 0 && dc === 0) continue;
+      const nr = r + dr, nc = c + dc;
+      if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS)
+        out.push([nr, nc]);
+    }
+  return out;
+}
+
+// ─── Board ────────────────────────────────────────────────────────────────────
+class Board {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.mines    = new Set();
+    this.flags    = new Set();
+    this.revealed = new Set();
+    this.adj      = Array.from({length: ROWS}, () => new Int8Array(COLS));
+    this.state    = 'idle';   // idle | playing | won | lost
+    this._first   = true;
+  }
+
+  _placeMines(sr, sc) {
+    const exclude = new Set();
+    for (let dr = -1; dr <= 1; dr++)
+      for (let dc = -1; dc <= 1; dc++)
+        exclude.add(key(sr + dr, sc + dc));
+
+    const pool = [];
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++)
+        if (!exclude.has(key(r, c))) pool.push([r, c]);
+
+    // Fisher-Yates partial shuffle
+    for (let i = 0; i < MINES; i++) {
+      const j = i + Math.floor(Math.random() * (pool.length - i));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+
+    for (let i = 0; i < MINES; i++) {
+      const [r, c] = pool[i];
+      this.mines.add(key(r, c));
+      for (const [nr, nc] of neighbors(r, c))
+        this.adj[nr][nc]++;
+    }
+  }
+
+  reveal(r, c) {
+    if (this.state === 'won' || this.state === 'lost') return;
+    const k = key(r, c);
+    if (this.flags.has(k) || this.revealed.has(k)) return;
+    if (this._first) {
+      this._placeMines(r, c);
+      this._first = false;
+      this.state = 'playing';
+    }
+    if (this.mines.has(k)) {
+      this.state = 'lost';
+      this.revealed.add(k);
+      return;
+    }
+    this._flood(r, c);
+    this._checkWin();
+  }
+
+  _flood(r, c) {
+    const stack = [[r, c]];
+    while (stack.length) {
+      const [cr, cc] = stack.pop();
+      const k = key(cr, cc);
+      if (this.revealed.has(k) || this.flags.has(k)) continue;
+      this.revealed.add(k);
+      if (this.adj[cr][cc] === 0 && !this.mines.has(k))
+        stack.push(...neighbors(cr, cc));
+    }
+  }
+
+  toggleFlag(r, c) {
+    if (this.state === 'won' || this.state === 'lost') return;
+    const k = key(r, c);
+    if (this.revealed.has(k)) return;
+    if (this.flags.has(k)) this.flags.delete(k);
+    else this.flags.add(k);
+  }
+
+  _checkWin() {
+    if (this.revealed.size === ROWS * COLS - MINES) this.state = 'won';
+  }
+
+  get hidden() {
+    const h = new Set();
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++) {
+        const k = key(r, c);
+        if (!this.revealed.has(k) && !this.flags.has(k)) h.add(k);
+      }
+    return h;
+  }
+
+  get minesLeft() { return MINES - this.flags.size; }
+}
+
+// ─── AI ───────────────────────────────────────────────────────────────────────
+class AI {
+  constructor(board) {
+    this.board      = board;
+    this.safeQueue  = [];
+    this.mineQueue  = [];
+    this.highlight  = new Map(); // key → color string
+  }
+
+  step() {
+    const b = this.board;
+    if (b.state !== 'playing') return false;
+
+    // flush queues
+    if (this.mineQueue.length) {
+      const k = this.mineQueue.shift();
+      if (!b.revealed.has(k) && !b.flags.has(k)) {
+        b.flags.add(k);
+        this.highlight.set(k, C.MINE_RED);
+      }
+      return true;
+    }
+    if (this.safeQueue.length) {
+      const k = this.safeQueue.shift();
+      if (!b.revealed.has(k) && !b.flags.has(k)) {
+        this.highlight.set(k, C.SAFE_GREEN);
+        const [r, c] = unkey(k);
+        b.reveal(r, c);
+      }
+      return true;
+    }
+
+    if (this._trivial()) return true;
+    if (this._csp())     return true;
+    this._probabilistic();
+    return b.state === 'playing';
+  }
+
+  // ── A: Trivial ───────────────────────────────────────────────────────────────
+  _trivial() {
+    const b = this.board;
+    let found = false;
+    for (const k of b.revealed) {
+      const [r, c] = unkey(k);
+      const n = b.adj[r][c];
+      if (n === 0) continue;
+      const nbrs    = neighbors(r, c);
+      const hidden  = nbrs.filter(([nr, nc]) => { const nk = key(nr, nc); return !b.revealed.has(nk) && !b.flags.has(nk); });
+      const flagged = nbrs.filter(([nr, nc]) => b.flags.has(key(nr, nc)));
+      if (!hidden.length) continue;
+      if (flagged.length === n) {
+        for (const [nr, nc] of hidden) {
+          const nk = key(nr, nc);
+          if (!this.safeQueue.includes(nk)) { this.safeQueue.push(nk); found = true; }
+        }
+      } else if (hidden.length + flagged.length === n) {
+        for (const [nr, nc] of hidden) {
+          const nk = key(nr, nc);
+          if (!this.mineQueue.includes(nk)) { this.mineQueue.push(nk); found = true; }
+        }
+      }
+    }
+    return found;
+  }
+
+  // ── B: CSP / Gaussian elimination ────────────────────────────────────────────
+  _csp() {
+    const b = this.board;
+    const fringe = new Set();
+    const constraints = []; // [{cells: Set<key>, count}]
+
+    for (const k of b.revealed) {
+      const [r, c] = unkey(k);
+      const n = b.adj[r][c];
+      if (n === 0) continue;
+      const nbrs    = neighbors(r, c);
+      const hidden  = nbrs.filter(([nr, nc]) => { const nk = key(nr, nc); return !b.revealed.has(nk) && !b.flags.has(nk); });
+      const flagged = nbrs.filter(([nr, nc]) => b.flags.has(key(nr, nc))).length;
+      const remain  = n - flagged;
+      if (hidden.length) {
+        const s = new Set(hidden.map(([nr, nc]) => key(nr, nc)));
+        s.forEach(x => fringe.add(x));
+        constraints.push({cells: s, count: remain});
+      }
+    }
+    if (!fringe.size) return false;
+
+    const cells = [...fringe];
+    const idx   = new Map(cells.map((c, i) => [c, i]));
+    const N     = cells.length;
+
+    // Build augmented matrix [A | b]
+    const mat = constraints.map(({cells: s, count}) => {
+      const row = new Float64Array(N + 1);
+      s.forEach(c => { row[idx.get(c)] = 1; });
+      row[N] = count;
+      return row;
+    });
+
+    // Gaussian elimination
+    let pivotRow = 0;
+    for (let col = 0; col < N; col++) {
+      let fp = -1;
+      for (let r = pivotRow; r < mat.length; r++) {
+        if (Math.abs(mat[r][col]) > 1e-9) { fp = r; break; }
+      }
+      if (fp === -1) continue;
+      [mat[pivotRow], mat[fp]] = [mat[fp], mat[pivotRow]];
+      const pv = mat[pivotRow][col];
+      for (let k = 0; k <= N; k++) mat[pivotRow][k] /= pv;
+      for (let r = 0; r < mat.length; r++) {
+        if (r !== pivotRow && Math.abs(mat[r][col]) > 1e-9) {
+          const f = mat[r][col];
+          for (let k = 0; k <= N; k++) mat[r][k] -= f * mat[pivotRow][k];
+        }
+      }
+      pivotRow++;
+    }
+
+    let deduced = false;
+    for (const row of mat) {
+      const nonzero = [];
+      for (let i = 0; i < N; i++) if (Math.abs(row[i]) > 1e-9) nonzero.push(i);
+      if (!nonzero.length) continue;
+      const rhs  = row[N];
+      const vals = nonzero.map(i => row[i]);
+      if (vals.every(v => v > 0.9) && Math.abs(rhs - nonzero.length) < 1e-9) {
+        for (const i of nonzero) {
+          const c = cells[i];
+          if (!b.flags.has(c) && !this.mineQueue.includes(c)) {
+            this.mineQueue.push(c); deduced = true;
+          }
+        }
+      }
+      if (vals.every(v => v > 0.9) && Math.abs(rhs) < 1e-9) {
+        for (const i of nonzero) {
+          const c = cells[i];
+          if (!b.revealed.has(c) && !this.safeQueue.includes(c)) {
+            this.safeQueue.push(c); deduced = true;
+          }
+        }
+      }
+    }
+    return deduced;
+  }
+
+  // ── C: Probabilistic (Monte Carlo) ───────────────────────────────────────────
+  _probabilistic() {
+    const b = this.board;
+    const fringe = new Set();
+    const constraints = [];
+
+    for (const k of b.revealed) {
+      const [r, c] = unkey(k);
+      const n = b.adj[r][c];
+      if (n === 0) continue;
+      const nbrs    = neighbors(r, c);
+      const hidden  = nbrs.filter(([nr, nc]) => { const nk = key(nr, nc); return !b.revealed.has(nk) && !b.flags.has(nk); });
+      const flagged = nbrs.filter(([nr, nc]) => b.flags.has(key(nr, nc))).length;
+      const remain  = n - flagged;
+      if (hidden.length) {
+        const s = new Set(hidden.map(([nr, nc]) => key(nr, nc)));
+        s.forEach(x => fringe.add(x));
+        constraints.push({cells: s, count: remain});
+      }
+    }
+
+    if (!fringe.size) {
+      const ha = [...b.hidden];
+      if (ha.length) {
+        const k = ha[Math.floor(Math.random() * ha.length)];
+        const [r, c] = unkey(k);
+        b.reveal(r, c);
+      }
+      return;
+    }
+
+    const fringeList = [...fringe];
+    const nF = fringeList.length;
+    const counts = new Float64Array(nF);
+    let valid = 0;
+    const MAX_SAMPLES = 500;
+    const minesLeft = b.minesLeft - [...b.flags].filter(k => b.flags.has(k)).length;
+
+    for (let s = 0; s < MAX_SAMPLES; s++) {
+      const ml = MINES - b.flags.size;
+      if (ml < 0 || ml > nF) break;
+      // Random assignment
+      const assignment = new Uint8Array(nF);
+      const shuffled = Array.from({length: nF}, (_, i) => i);
+      for (let i = 0; i < ml; i++) {
+        const j = i + Math.floor(Math.random() * (nF - i));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+        assignment[shuffled[i]] = 1;
+      }
+      // Check constraints
+      let ok = true;
+      for (const {cells, count} of constraints) {
+        let total = 0;
+        for (const c of cells) {
+          const fi = fringeList.indexOf(c);
+          if (fi !== -1) total += assignment[fi];
+        }
+        if (total !== count) { ok = false; break; }
+      }
+      if (ok) {
+        valid++;
+        for (let i = 0; i < nF; i++) counts[i] += assignment[i];
+      }
+    }
+
+    if (valid === 0) {
+      const ha = [...b.hidden];
+      if (ha.length) { const k = ha[Math.floor(Math.random() * ha.length)]; const [r, c] = unkey(k); b.reveal(r, c); }
+      return;
+    }
+
+    let bestI = 0, bestProb = Infinity;
+    for (let i = 0; i < nF; i++) {
+      const p = counts[i] / valid;
+      if (p < bestProb) { bestProb = p; bestI = i; }
+    }
+    const best = fringeList[bestI];
+    this.highlight.set(best, C.SAFE_GREEN);
+    const [r, c] = unkey(best);
+    b.reveal(r, c);
+  }
+}
+
+// ─── Renderer ─────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+canvas.width  = W;
+canvas.height = H;
+
+function cellRect(r, c) {
+  return { x: PAD + c * CELL, y: PAD + TOP_BAR + r * CELL, w: CELL - 2, h: CELL - 2 };
+}
+
+function rrect(x, y, w, h, r, fill, strokeColor, lineW = 1) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  if (fill)        { ctx.fillStyle   = fill;        ctx.fill(); }
+  if (strokeColor) { ctx.strokeStyle = strokeColor; ctx.lineWidth = lineW; ctx.stroke(); }
+}
+
+function render(board, ai, aiActive, btnRect, mx, my) {
+  // Background
+  ctx.fillStyle = C.BG;
+  ctx.fillRect(0, 0, W, H);
+
+  // Top bar
+  ctx.fillStyle = '#14162200';
+  ctx.fillRect(0, 0, W, TOP_BAR);
+  ctx.strokeStyle = C.BORDER_DIM;
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, TOP_BAR); ctx.lineTo(W, TOP_BAR); ctx.stroke();
+
+  // Mine counter
+  ctx.font = 'bold 17px "Segoe UI", system-ui';
+  ctx.fillStyle = C.FLAG_AMBER;
+  ctx.fillText(`💣 ${String(board.minesLeft).padStart(2, '0')}`, PAD, TOP_BAR / 2 + 6);
+
+  // Status
+  const statusMap = { idle: 'Click to start', playing: '', won: 'YOU WIN!', lost: 'BOOM!' };
+  const stCol     = board.state === 'won' ? C.SAFE_GREEN : board.state === 'lost' ? C.MINE_RED : C.TEXT_DIM;
+  ctx.fillStyle = stCol;
+  ctx.font = 'bold 17px "Segoe UI", system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText(statusMap[board.state], W / 2, TOP_BAR / 2 + 6);
+  ctx.textAlign = 'left';
+
+  // AI button
+  const bFill   = aiActive ? C.BTN_ON   : C.BTN_OFF;
+  const bBorder = aiActive ? C.SAFE_GREEN : C.BTN_BORDER;
+  rrect(btnRect.x, btnRect.y, btnRect.w, btnRect.h, 8, bFill, bBorder, 2);
+  ctx.font = 'bold 15px "Segoe UI", system-ui';
+  ctx.fillStyle = C.TEXT_MAIN;
+  ctx.textAlign = 'center';
+  ctx.fillText(aiActive ? 'AI: ON' : 'AI: OFF', btnRect.x + btnRect.w / 2, btnRect.y + btnRect.h / 2 + 5);
+  ctx.textAlign = 'left';
+
+  // Reset hint
+  ctx.font = '14px "Segoe UI", system-ui';
+  ctx.fillStyle = C.TEXT_DIM;
+  ctx.textAlign = 'right';
+  ctx.fillText('R = Reset', W - PAD, TOP_BAR / 2 + 5);
+  ctx.textAlign = 'left';
+
+  // Grid
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const { x, y, w, h } = cellRect(r, c);
+      const k     = key(r, c);
+      const hover = mx >= x && mx <= x + w && my >= y && my <= y + h;
+
+      if (board.revealed.has(k)) {
+        rrect(x, y, w, h, 5, C.CELL_REV, C.BORDER_DIM, 1);
+        if (board.mines.has(k)) {
+          rrect(x, y, w, h, 5, C.MINE_RED, null);
+          ctx.font = 'bold 20px "Segoe UI", system-ui';
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.fillText('✕', x + w / 2, y + h / 2 + 7);
+          ctx.textAlign = 'left';
+        } else {
+          const n = board.adj[r][c];
+          if (n > 0) {
+            ctx.font = 'bold 20px "Segoe UI", system-ui';
+            ctx.fillStyle = NUM_COLORS[n];
+            ctx.textAlign = 'center';
+            ctx.fillText(String(n), x + w / 2, y + h / 2 + 7);
+            ctx.textAlign = 'left';
+          }
+        }
+      } else {
+        if (ai.highlight.has(k)) {
+          const hlCol = ai.highlight.get(k);
+          rrect(x, y, w, h, 6, hlCol, hlCol, 2);
+        } else {
+          const bg = hover ? C.CELL_HOVER : C.CELL_HIDDEN;
+          const br = hover ? C.BORDER_LIT : C.BORDER_DIM;
+          rrect(x, y, w, h, 6, bg, br, 1);
+        }
+        if (board.flags.has(k)) {
+          ctx.font = 'bold 18px "Segoe UI", system-ui';
+          ctx.fillStyle = C.FLAG_AMBER;
+          ctx.textAlign = 'center';
+          ctx.fillText('⚑', x + w / 2, y + h / 2 + 6);
+          ctx.textAlign = 'left';
+        }
+      }
+    }
+  }
+
+  // Overlay dialog
+  if (board.state === 'won' || board.state === 'lost') {
+    const isWin   = board.state === 'won';
+    const title   = isWin ? (aiActive ? 'AI Solves!' : 'You Win!') : (aiActive ? 'AI Loses!' : 'You Lose!');
+    const sub     = isWin ? 'Press R to play again' : 'Press R to try again';
+    const accent  = isWin ? C.SAFE_GREEN : C.MINE_RED;
+
+    // Dim overlay
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+
+    const dw = 300, dh = 130;
+    const dx = W / 2 - dw / 2, dy = H / 2 - dh / 2;
+
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    rrect(dx + 4, dy + 4, dw, dh, 16, 'rgba(0,0,0,0.6)', null);
+
+    // Box
+    rrect(dx, dy, dw, dh, 16, '#14162600');
+    ctx.fillStyle = '#141626';
+    ctx.beginPath(); ctx.roundRect(dx, dy, dw, dh, 16); ctx.fill();
+    ctx.strokeStyle = accent; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(dx, dy, dw, dh, 16); ctx.stroke();
+
+    // Accent strip at top
+    rrect(dx + 2, dy + 2, dw - 4, 4, 4, accent, null);
+
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 26px "Segoe UI", system-ui';
+    ctx.fillStyle = accent;
+    ctx.fillText(title, W / 2, dy + 52);
+
+    ctx.font = '15px "Segoe UI", system-ui';
+    ctx.fillStyle = C.TEXT_DIM;
+    ctx.fillText(sub, W / 2, dy + 86);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ─── Game loop ────────────────────────────────────────────────────────────────
+let board     = new Board();
+let ai        = new AI(board);
+let aiActive  = false;
+let lastAiTs  = 0;
+let mouseX    = -1, mouseY = -1;
+let aiTimer   = null;
+
+const BTN_W = 100, BTN_H = 36;
+const btnRect = {
+  x: W / 2 - BTN_W / 2,
+  y: TOP_BAR / 2 - BTN_H / 2,
+  w: BTN_W,
+  h: BTN_H,
+};
+
+function insideBtn(mx, my) {
+  return mx >= btnRect.x && mx <= btnRect.x + btnRect.w &&
+         my >= btnRect.y && my <= btnRect.y + btnRect.h;
+}
+
+function resetGame() {
+  clearInterval(aiTimer);
+  aiTimer = null;
+  board    = new Board();
+  ai       = new AI(board);
+  aiActive = false;
+  draw();
+}
+
+function startAiTick() {
+  if (aiTimer) clearInterval(aiTimer);
+  aiTimer = setInterval(() => {
+    if (!aiActive || board.state !== 'playing') return;
+    ai.highlight.clear();
+    ai.step();
+    draw();
+    if (board.state !== 'playing') clearInterval(aiTimer);
+  }, AI_DELAY);
+}
+
+function draw() {
+  render(board, ai, aiActive, btnRect, mouseX, mouseY);
+}
+
+// Mouse move for hover
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - rect.left) * (W / rect.width);
+  mouseY = (e.clientY - rect.top)  * (H / rect.height);
+  draw();
+});
+
+canvas.addEventListener('mouseleave', () => { mouseX = -1; mouseY = -1; draw(); });
+
+canvas.addEventListener('mousedown', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top)  * (H / rect.height);
+
+  if (insideBtn(mx, my)) {
+    aiActive = !aiActive;
+    if (aiActive && board.state === 'idle') {
+      board.reveal(Math.floor(Math.random() * ROWS), Math.floor(Math.random() * COLS));
+    }
+    if (aiActive && board.state === 'playing') {
+      startAiTick();
+    } else {
+      clearInterval(aiTimer); aiTimer = null;
+    }
+    draw(); return;
+  }
+
+  // Grid click
+  const col = Math.floor((mx - PAD) / CELL);
+  const row = Math.floor((my - PAD - TOP_BAR) / CELL);
+  if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return;
+
+  if (e.button === 0) board.reveal(row, col);
+  else if (e.button === 2) board.toggleFlag(row, col);
+  ai.highlight.clear();
+  draw();
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') resetGame();
+});
+
+draw();
+</script>
+</body>
+</html>
